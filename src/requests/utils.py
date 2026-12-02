@@ -18,6 +18,7 @@ import struct
 import sys
 import tempfile
 import warnings
+import weakref
 import zipfile
 from collections import OrderedDict
 from collections.abc import Generator, Iterable
@@ -70,12 +71,84 @@ from .structures import CaseInsensitiveDict
 
 if TYPE_CHECKING:
     from http.cookiejar import CookieJar
-    from io import BufferedWriter
+    from io import BinaryIO, BufferedWriter
 
     from . import _types as _t
     from .models import PreparedRequest, Request, Response
 
 NETRC_FILES: Final = (".netrc", "_netrc")
+
+
+def _remove_temp_file(path: str) -> None:
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+class _BodyBuffer:
+    """A disk-backed copy of a request body that may be replayed.
+
+    Non-rewindable bodies (for example generators) are copied to a temporary
+    file so they can be sent again when a redirect preserves the request body.
+    Each call to :meth:`new_reader` returns a new file object with its own
+    position, which allows copied prepared requests to be consumed
+    independently.
+    """
+
+    def __init__(self, data: Iterable[bytes | str]) -> None:
+        self._length = 0
+        buffer = tempfile.NamedTemporaryFile(delete=False)
+        self._path = buffer.name
+
+        try:
+            body_read = getattr(data, "read", None)
+            if callable(body_read):
+                while True:
+                    chunk = body_read(64 * 1024)
+                    if not chunk:
+                        break
+
+                    self._write_chunk(buffer, chunk)
+            else:
+                for chunk in data:
+                    self._write_chunk(buffer, chunk)
+        except BaseException:
+            buffer.close()
+            _remove_temp_file(self._path)
+            raise
+        else:
+            buffer.close()
+
+        self._finalizer = weakref.finalize(self, _remove_temp_file, self._path)
+
+    def _write_chunk(
+        self, buffer: BinaryIO, chunk: bytes | bytearray | memoryview | str
+    ) -> None:
+        if isinstance(chunk, str):
+            chunk = chunk.encode("utf-8")
+        elif not isinstance(chunk, bytes):
+            chunk = bytes(chunk)
+
+        buffer.write(chunk)
+        self._length += len(chunk)
+
+    def __len__(self) -> int:
+        return self._length
+
+    @property
+    def length(self) -> int:
+        return self._length
+
+    @property
+    def name(self) -> str:
+        return self._path
+
+    def new_reader(self) -> BinaryIO:
+        return open(self._path, "rb")
+
+    def close(self) -> None:
+        self._finalizer()
 
 
 # Certificate is extracted by certifi when needed.
@@ -1140,6 +1213,20 @@ def rewind_body(prepared_request: PreparedRequest) -> None:
     """Move file pointer back to its recorded starting position
     so it can be read again on redirect.
     """
+    if prepared_request._body_buffer is not None:
+        body_seek = getattr(prepared_request.body, "seek", None)
+        if body_seek is None:
+            prepared_request.body = prepared_request._body_buffer.new_reader()
+            return
+
+        try:
+            body_seek(0)
+        except (OSError, TypeError, ValueError):
+            # The reader may have been closed while another copy kept the
+            # buffer alive. Give this request a fresh cursor instead.
+            prepared_request.body = prepared_request._body_buffer.new_reader()
+        return
+
     body_seek = getattr(prepared_request.body, "seek", None)
     if body_seek is not None and isinstance(
         prepared_request._body_position,

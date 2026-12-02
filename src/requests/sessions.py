@@ -255,7 +255,7 @@ class SessionRedirectMixin:
                 purged_headers = ("Content-Length", "Content-Type", "Transfer-Encoding")
                 for header in purged_headers:
                     prepared_request.headers.pop(header, None)
-                prepared_request.body = None
+                prepared_request._clear_body()
 
             headers = prepared_request.headers
             headers.pop("Cookie", None)
@@ -272,12 +272,14 @@ class SessionRedirectMixin:
             proxies = self.rebuild_proxies(prepared_request, proxies)
             self.rebuild_auth(prepared_request, resp)
 
-            # A failed tell() sets `_body_position` to `object()`. This non-None
-            # value ensures `rewindable` will be True, allowing us to raise an
-            # UnrewindableBodyError, instead of hanging the connection.
-            rewindable = prepared_request._body_position is not None and (
-                "Content-Length" in headers or "Transfer-Encoding" in headers
-            )
+            # A buffered body, or a body with a recorded position, can be
+            # replayed. A non-integer marker in `_body_position` also makes
+            # `rewindable` True so we raise UnrewindableBodyError instead of
+            # hanging the connection.
+            rewindable = (
+                prepared_request._body_buffer is not None
+                or prepared_request._body_position is not None
+            ) and ("Content-Length" in headers or "Transfer-Encoding" in headers)
 
             # Attempt to rewind consumed file-like object.
             if rewindable:

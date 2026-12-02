@@ -70,6 +70,7 @@ from .hooks import default_hooks
 from .status_codes import codes
 from .structures import CaseInsensitiveDict
 from .utils import (
+    _BodyBuffer,
     check_header_validity,
     get_auth_from_url,
     guess_filename,
@@ -403,6 +404,7 @@ class PreparedRequest(RequestEncodingMixin, RequestHooksMixin):
     body: _t.BodyType
     hooks: dict[str, list[_t.HookType]]
     _body_position: int | object | None
+    _body_buffer: _BodyBuffer | None
 
     def __init__(self) -> None:
         #: HTTP verb to send to the server.
@@ -420,6 +422,8 @@ class PreparedRequest(RequestEncodingMixin, RequestHooksMixin):
         self.hooks = default_hooks()
         #: integer denoting starting position of a readable file-like body.
         self._body_position = None
+        #: disk-backed copy of a non-rewindable body.
+        self._body_buffer = None
 
     def prepare(
         self,
@@ -459,10 +463,26 @@ class PreparedRequest(RequestEncodingMixin, RequestHooksMixin):
         p.url = self.url
         p.headers = self.headers.copy() if self.headers is not None else None  # type: ignore[assignment]
         p._cookies = _copy_cookie_jar(self._cookies)
-        p.body = self.body
         p.hooks = self.hooks
         p._body_position = self._body_position
+        if self._body_buffer is not None and self.body is not None:
+            p._body_buffer = self._body_buffer
+            p.body = self._body_buffer.new_reader()
+        else:
+            p._body_buffer = None
+            p.body = self.body
         return p
+
+    def _clear_body(self) -> None:
+        """Drop the request body and release this request's body buffer."""
+        body = self.body
+        self.body = None
+        self._body_position = None
+
+        if self._body_buffer is not None:
+            self._body_buffer = None
+            if body is not None and getattr(body, "close", None) is not None:
+                body.close()
 
     def prepare_method(self, method: str | None) -> None:
         """Prepares the given HTTP method."""
@@ -585,6 +605,16 @@ class PreparedRequest(RequestEncodingMixin, RequestHooksMixin):
         body = None
         content_type = None
 
+        if self._body_buffer is not None:
+            # Re-preparing replaces the old buffered body. Close our reader
+            # before dropping the last reference to the old buffer.
+            old_body = self.body
+            if old_body is not None and getattr(old_body, "close", None) is not None:
+                old_body.close()
+
+        self._body_position = None
+        self._body_buffer = None
+
         if not data and json is not None:
             # urllib3 requires a bytes-like body. Python 2's json.dumps
             # provides this natively, but Python 3 gives a Unicode string.
@@ -599,32 +629,75 @@ class PreparedRequest(RequestEncodingMixin, RequestHooksMixin):
                 body = body.encode("utf-8")
 
         # data that proxies attributes to underlying objects needs hasattr
-        is_iterable = isinstance(data, Iterable) or hasattr(data, "__iter__")
-        if is_iterable and not isinstance(data, (str, bytes, list, tuple, Mapping)):
-            try:
-                length = super_len(data)
-            except (TypeError, AttributeError, UnsupportedOperation):
-                length = None
-
-            body = data
-
-            if getattr(body, "tell", None) is not None:
-                # Record the current file position before reading.
-                # This will allow us to rewind a file in the event
-                # of a redirect.
-                try:
-                    self._body_position = body.tell()  # type: ignore[union-attr]  # guarded by getattr check
-                except OSError:
-                    # This differentiates from None, allowing us to catch
-                    # a failed `tell()` later when trying to rewind the body
-                    self._body_position = object()
-
+        is_stream = (
+            isinstance(data, Iterable)
+            or hasattr(data, "__iter__")
+            or _t.has_read(data)
+        )
+        if is_stream and not isinstance(data, (str, bytes, list, tuple, Mapping)):
             if files:
                 raise NotImplementedError(
                     "Streamed bodies and files are mutually exclusive."
                 )
 
-            if length:
+            body = data
+
+            try:
+                length = super_len(data)
+            except (TypeError, AttributeError, UnsupportedOperation):
+                length = None
+
+            tell = getattr(body, "tell", None)
+            seek = getattr(body, "seek", None)
+            rewindable = False
+            position: int | None = None
+            tell_failed = False
+            if tell is not None:
+                # Record the current file position before reading.
+                # This will allow us to rewind a file in the event
+                # of a redirect.
+                try:
+                    position = body.tell()  # type: ignore[union-attr]  # guarded by getattr check
+                except (OSError, TypeError, UnsupportedOperation, ValueError):
+                    tell_failed = True
+                else:
+                    if seek is not None:
+                        try:
+                            seek(position)  # type: ignore[union-attr]  # guarded by getattr check
+                        except (
+                            OSError,
+                            TypeError,
+                            UnsupportedOperation,
+                            ValueError,
+                        ):
+                            pass
+                        else:
+                            self._body_position = position
+                            rewindable = True
+
+            should_buffer = not rewindable
+            if should_buffer and not callable(getattr(body, "read", None)):
+                try:
+                    iter(body)  # type: ignore[arg-type]  # type is checked dynamically
+                except TypeError:
+                    # Keep the previous failure mode for objects that only
+                    # pretend to be iterable.
+                    self._body_position = (
+                        object() if tell_failed or position is None else position
+                    )
+                    should_buffer = False
+
+            if should_buffer:
+                # The body cannot be rewound in place. Buffer it so redirects
+                # that preserve the request body can replay it.
+                self._body_buffer = _BodyBuffer(cast("Iterable[bytes | str]", body))
+                length = self._body_buffer.length
+                body = self._body_buffer.new_reader()
+
+            if self._body_buffer is not None:
+                self.headers.pop("Transfer-Encoding", None)
+                self.headers["Content-Length"] = builtin_str(length)
+            elif length:
                 self.headers["Content-Length"] = builtin_str(length)
             else:
                 self.headers["Transfer-Encoding"] = "chunked"
